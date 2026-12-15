@@ -2193,6 +2193,20 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     const std::string code_var = code_var_for(ins);
     const std::string data_var = data_var_for(ins);
     const std::string int_var = int_var_for(ins);
+    // TCC (the on-device bank compiler) has no optimizer, so an extra local is
+    // a real stack slot and two memory operations. Keep _code only where a
+    // branch/PC-write body may zero it before the tick; otherwise fold the
+    // code-cost expression directly into the single tick site below.
+    const bool branch_or_pc_write =
+        ins.op == IrOp::B || ins.op == IrOp::BL || ins.op == IrOp::BX ||
+        ins.op == IrOp::BLX_reg || ins.op == IrOp::BLX_imm ||
+        ins.op == IrOp::BL_prefix || ins.op == IrOp::BL_suffix ||
+        ins.op == IrOp::LDM || ins.op == IrOp::STM ||
+        ins.op == IrOp::SWI || ins.op == IrOp::MCR ||
+        ins.op == IrOp::MRC || ins.op == IrOp::CDP ||
+        ins.op == IrOp::MRS || ins.op == IrOp::MSR ||
+        writes_pc_nonbranch(ins);
+    const bool inline_code = !branch_or_pc_write;
     os << "    uint32_t " << cyc_var << " = 1u;\n";
     // ARM9 combine accumulators (arm9_cycle_combine — melonDS AddCycles_C/
     // CI/CD/CDI). Declared here (unconditionally, like _cyc) so they are
@@ -2203,8 +2217,10 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     // accumulated only inside the guard), so a runtime cond-fail combines as
     // class C (numC only) — matching melonDS exactly. All three are dead
     // code on the ARM7 path.
-    os << "    uint32_t " << code_var << " = "
-       << code_numc_expr(ins.pc, ins.thumb) << ";\n";
+    if (!inline_code) {
+        os << "    uint32_t " << code_var << " = "
+           << code_numc_expr(ins.pc, ins.thumb) << ";\n";
+    }
     os << "    uint32_t " << data_var << " = 0u;\n";
     os << "    uint32_t " << int_var << " = 0u;\n";
 
@@ -2225,8 +2241,13 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
         if (writes_pc_nonbranch(ins)) {
             exec_cost += 2u;  // pipeline refill
         }
-        os << indent << cyc_var << " = " << exec_cost << "u;\n";
-        os << indent << int_var << " = " << arm9_internal_cost(ins) << "u;\n";
+        if (exec_cost != 1u) {
+            os << indent << cyc_var << " = " << exec_cost << "u;\n";
+        }
+        const uint32_t internal_cost = arm9_internal_cost(ins);
+        if (internal_cost != 0u) {
+            os << indent << int_var << " = " << internal_cost << "u;\n";
+        }
     }
 
     bool ok = false;
@@ -2314,8 +2335,16 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     // above, so this site never sees a taken branch / PC write — no refill
     // term. has_data reflects whether THIS op (if it in fact executed —
     // cond-fail leaves _data/_int at 0, see above) made a data-bus access.
-    os << "    runtime_tick("
-       << arm9_tick_expr(ins, arm9_has_data(ins.op)) << ");\n";
+    if (inline_code) {
+        os << "    runtime_tick("
+           << arm9_tick_expr_ex(code_numc_expr(ins.pc, ins.thumb), cyc_var,
+                                data_var, int_var, arm9_has_data(ins.op),
+                                arm7_is_load(ins.op), "")
+           << ");\n";
+    } else {
+        os << "    runtime_tick("
+           << arm9_tick_expr(ins, arm9_has_data(ins.op)) << ");\n";
+    }
     // An IRQ handler may have reached the scheduler cap and unwound through
     // runtime_tick(). Do not let the interrupted generated body continue and
     // overwrite the handler's resumable PC.
